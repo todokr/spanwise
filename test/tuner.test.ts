@@ -202,7 +202,7 @@ excluded: []
     const app = project({
       "package.json": '{"name":"js","type":"module"}',
       "work.js": `const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-export async function order() { tiny(); await log(); await pay(); }
+export async function order() { for (let i = 0; i < 5; i++) tiny(); await log(); await pay(); }
 async function log() { await wait(1); }
 export function tiny() { return 1; }
 export async function pay() { await wait(100); }

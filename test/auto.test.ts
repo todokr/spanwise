@@ -20,7 +20,7 @@ const MAIL = `const sleep = (ms: number) => new Promise<void>((r) => setTimeout(
 export async function deliver(id: string) { await sleep(4); return id; }
 `;
 const MAIN = `import { place } from "./order.service.js";
-for (let i = 0; i < 4; i++) if ((await place("a" + i)) !== "a" + i) throw new Error("wrong result");
+for (let i = 0; i < 12; i++) if ((await place("a" + i)) !== "a" + i) throw new Error("wrong result");
 `;
 const PLAN = "radiosonde.plan.yaml";
 const RUN = `${process.execPath} ${path.resolve("node_modules/typescript/bin/tsc")} && ${process.execPath} dist/main.js`;
@@ -65,7 +65,7 @@ describe("auto", () => {
     expect(status).toBe(0);
     expect(report).toMatchObject({
       ok: true,
-      spans: [{ function: "src/mail.ts#deliver", reason: "because", observed: { count: 4 } }],
+      spans: [{ function: "src/mail.ts#deliver", reason: "because", observed: { count: 12 } }],
       // `notify` only passes the call on, which the measurement shows.
       dropped: [{ function: "src/notify.ts#notify", new: true, reason: expect.stringMatching(/^Measured: covers the same time/) }],
       files: [PLAN, "src/mail.ts"],
