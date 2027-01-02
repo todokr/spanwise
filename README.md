@@ -13,29 +13,27 @@ POST /orders 74.64ms
    └─ OrderRepository.save 4.09ms
 ```
 
-## 使い方
+## セットアップ
 
-npm には未公開なので、GitHub からインストールします。
+初めて入れるときに、上から順に 1 回だけ行います。
+
+1. [インストールする](#1-インストールする)
+2. [最初の計画を作る](#2-最初の計画を作る)
+3. [コードに反映して、確かめる](#3-コードに反映して確かめる)
+4. [Span の送り先を用意する](#4-span-の送り先を用意する)
+5. [Claude Code の skill を入れる](#5-claude-code-の-skill-を入れる)（任意）
+6. [CI で抜けを探す](#6-ci-で抜けを探す)（任意）
+
+### 1. インストールする
+
+Node.js 20.6 以上が要ります。npm には未公開なので、GitHub から入れます。
 
 ```sh
 npm install -D github:todokr/radiosonde
 npm install @opentelemetry/api        # 計装したコードが使う唯一の依存
-
-npx radiosonde analyze                # 関数と呼び出し関係を調べる
-npx radiosonde plan                   # Span を付ける関数を LLM が選ぶ → radiosonde.plan.yaml
-npx radiosonde auto                   # 実装のあとに。新しい関数の判断から apply、verify まで続けて行う
-npx radiosonde plan --new             # 計画にない新しい関数だけを判断して、計画に足す
-npx radiosonde apply                  # Diff を見せて、確認してから書き換える
-npx radiosonde verify --command "npm run test:e2e"
-npx radiosonde check                  # コードが変わって生じた観測の抜けを探す
-npx radiosonde accept                 # check の指摘を、Span を増やさずに片付ける
-npx radiosonde tune                   # 記録した Trace から、計画の直し方を提案する
-npx radiosonde untested --usage traces.json  # 実際には通るのに、テストでは通っていない関数を探す
-npx radiosonde report                 # 計装の状況と、計画からのずれ
-npx radiosonde rollback               # 元に戻す
 ```
 
-### pnpm を使う場合
+#### pnpm を使う場合
 
 pnpm は、GitHub から入れるパッケージのビルドを既定で止めます。pnpm 11 以降では、コミットを指定して許可します。モノレポでは、計装するパッケージのディレクトリで実行してください。
 
@@ -52,9 +50,131 @@ pnpm exec radiosonde analyze          # 以降は npx を pnpm exec に読み替
 
 pnpm 10 では、`pnpm add -D --allow-build=radiosonde github:todokr/radiosonde` で入ります。
 
+### 2. 最初の計画を作る
+
+```sh
+npx radiosonde analyze                # 関数と呼び出し関係を調べる
+npx radiosonde plan                   # Span を付ける関数を LLM が選ぶ → radiosonde.plan.yaml
+```
+
+`plan` は、既定では `ANTHROPIC_API_KEY` で Anthropic API を使います。サインイン済みの Claude Code に選ばせるなら `--provider claude-cli`、コードをどこにも送らないなら `--provider static` を付けます（[違い](#plan-誰が選ぶか)）。
+
+`radiosonde.plan.yaml` を読み、合わない判断があれば `spans` と `excluded` の間で項目を移します。
+
+### 3. コードに反映して、確かめる
+
+`verify` が実行するコマンドを、`radiosonde.config.json` に書きます。計装した関数を通るもの（E2E テストなど）を選んでください。`auto` も同じ設定を使います。
+
+```json
+{
+  "verify": {
+    "start": "npm start",
+    "readyUrl": "http://localhost:3000/health",
+    "command": "npm run test:e2e"
+  }
+}
+```
+
+サーバーを別に起動しなくてよいコマンドなら、`command` だけを書きます。
+
+```sh
+npx radiosonde apply                  # Diff を見せて、確認してから書き換える
+npx radiosonde verify                 # 実行して、Span が出ることを確かめる
+```
+
+ソースの変更と一緒に、`radiosonde.plan.yaml` と `radiosonde.config.json` もコミットします。作業用の `.radiosonde/` は、自動で Git の対象から外れます。
+
+### 4. Span の送り先を用意する
+
+Radiosonde が足すのは、Span を作るコードだけです。**アプリケーションで OpenTelemetry SDK を起動していないと、Span はどこにも届きません。** `verify` は自前の記録用の SDK を使うので、SDK がなくても成功します。
+
+すでに SDK を起動しているなら、この手順は要りません。なければ、次の例から始められます。例のパッケージの今の版には、Node.js 22.15 以上が要ります。
+
+```sh
+npm install @opentelemetry/sdk-node @opentelemetry/auto-instrumentations-node @opentelemetry/instrumentation
+```
+
+`telemetry.mjs`:
+
+```js
+import { register } from "node:module";
+import { getNodeAutoInstrumentations } from "@opentelemetry/auto-instrumentations-node";
+import { NodeSDK } from "@opentelemetry/sdk-node";
+
+// ES Modules のアプリケーションだけに要る。CommonJS なら、次の行と 1 行目の import を消す
+register("@opentelemetry/instrumentation/hook.mjs", import.meta.url);
+
+const sdk = new NodeSDK({ instrumentations: [getNodeAutoInstrumentations()] });
+sdk.start();
+// 終了する前に、残っている Span を送る
+process.once("SIGTERM", () => void sdk.shutdown().finally(() => process.exit(0)));
+```
+
+アプリケーションより先に読み込みます。まず画面に出して、Radiosonde が付けた名前の Span があることを確かめます。
+
+```sh
+OTEL_SERVICE_NAME=my-app OTEL_TRACES_EXPORTER=console node --import ./telemetry.mjs dist/main.js
+```
+
+出たら、OTLP を受け取れる送り先（OpenTelemetry Collector など）を指定します。
+
+```sh
+OTEL_SERVICE_NAME=my-app OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 node --import ./telemetry.mjs dist/main.js
+```
+
+HTTP や DB のライブラリの Span も一緒に記録され、Radiosonde の Span はその間に入ります。
+
+### 5. Claude Code の skill を入れる
+
+機能を実装したあとの計装の更新を、Claude Code に任せられます。関数の判断も Claude Code が行うので、API キーは要りません。手順は skill にしてあるので、プロジェクトにコピーしてコミットします。
+
+```sh
+mkdir -p .claude/skills
+cp -r node_modules/radiosonde/skills/radiosonde .claude/skills/
+```
+
+Claude Code が自分で使うように、`CLAUDE.md` にも 1 行書いておきます。
+
+```md
+サーバー側の機能を実装したら、最後に radiosonde の skill で計装を更新する。
+```
+
+### 6. CI で抜けを探す
+
+計装の更新を忘れても気付けるように、[`check`](#check-観測の抜けを探す) を実行します。LLM は使わず、コードも送りません。
+
+```yaml
+- run: npm ci          # 型情報がないと、呼び出し関係を正しく調べられない
+- run: npx radiosonde check
+```
+
+既定では、見つかっても CI は失敗しません。
+
+## 使い方
+
+セットアップのあと、普段使うのは `auto` です。機能を実装したあとに実行します。Claude Code では `/radiosonde` で呼び出せます。
+
+```sh
+npx radiosonde auto                   # 新しい関数の判断から apply、verify まで続けて行う
+```
+
+個別に実行するコマンド:
+
+```sh
+npx radiosonde plan --new             # 計画にない新しい関数だけを判断して、計画に足す
+npx radiosonde apply                  # 計画を直したあと、ソースを合わせる
+npx radiosonde verify                 # 実行して、Span が出ることを確かめる
+npx radiosonde check                  # コードが変わって生じた観測の抜けを探す
+npx radiosonde accept                 # check の指摘を、Span を増やさずに片付ける
+npx radiosonde tune                   # 記録した Trace から、計画の直し方を提案する
+npx radiosonde untested --usage traces.json  # 実際には通るのに、テストでは通っていない関数を探す
+npx radiosonde report                 # 計装の状況と、計画からのずれ
+npx radiosonde rollback               # 元に戻す
+```
+
 ### 共通の注意
 
-Node.js 20.6 以上で動きます。どのコマンドも `--json` で機械可読な出力になります。端末以外から実行するときは `auto` と `plan` と `apply` と `rollback` に `--yes` が必要です。
+どのコマンドも `--json` で機械可読な出力になります。端末以外から実行するときは `auto` と `plan` と `apply` と `rollback` に `--yes` が必要です。
 
 ### plan: 誰が選ぶか
 
@@ -125,22 +245,7 @@ Spans removed after measuring (1)
 
 #### Claude Code から使う
 
-関数の判断を Claude Code に任せると、API キーは要りません。手順は skill にしてあるので、プロジェクトにコピーしてコミットします。
-
-```sh
-mkdir -p .claude/skills
-cp -r node_modules/radiosonde/skills/radiosonde .claude/skills/
-```
-
-実行方法、関数を選ぶ基準、失敗したときの対処、結果の見せ方は [`SKILL.md`](skills/radiosonde/SKILL.md) にあります。プロジェクトに合わせて直してください。Radiosonde を更新したときは、コピーし直します。
-
-`/radiosonde` で呼び出せます。機能を実装したあとに Claude Code が自分で使うように、`CLAUDE.md` にも 1 行書いておきます。
-
-```md
-サーバー側の機能を実装したら、最後に radiosonde の skill で計装を更新する。
-```
-
-それでも使い忘れることはあります。CI で [`check`](#check-観測の抜けを探す) を実行しておくと、漏れに気付けます。
+[skill を入れる](#5-claude-code-の-skill-を入れる)と、`/radiosonde` で呼び出せます。実行方法、関数を選ぶ基準、失敗したときの対処、結果の見せ方は [`SKILL.md`](skills/radiosonde/SKILL.md) にあります。プロジェクトに合わせて直してください。Radiosonde を更新したときは、コピーし直します。
 
 ### verify: 何を確かめるか
 
@@ -172,12 +277,7 @@ Jest はテストごとに独立したグローバルを使うため、Jest の�
     Boundary to pg
 ```
 
-どれも目安なので、既定では見つかっても終了コードは 0 です。CI を失敗させるには、`--strict` を付けるか、設定の `check.failOn` に種類を並べます。
-
-```yaml
-- run: npm ci          # 型情報がないと、呼び出し関係を正しく調べられない
-- run: npx radiosonde check
-```
+どれも目安なので、既定では見つかっても終了コードは 0 です。CI を失敗させるには、`--strict` を付けるか、設定の `check.failOn` に種類を並べます。CI での書き方は[セットアップ](#6-ci-で抜けを探す)にあります。
 
 `new` は `auto` で片付けるか、`plan --new` で計画に足して `apply` します。Span を増やさずに片付けるなら `radiosonde accept <関数名>` を使います。`new` は `excluded` に入れ、`changed` は今のコードを新しい基準にし、`lost` は移動先に付け替えるか項目を消します。関数名を省くと全部が対象です。計画に書いたコメントは残ります。
 
