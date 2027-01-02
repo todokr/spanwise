@@ -13,6 +13,8 @@ export interface RunOptions {
   logFile: string;
   /** Also print the output of the commands. */
   verbose?: boolean;
+  /** Ends the run early, and stops what it started. */
+  signal?: AbortSignal;
 }
 
 export interface RunResult {
@@ -59,9 +61,10 @@ export async function runAndRecord(o: RunOptions): Promise<RunResult> {
   };
 
   const deadline = Date.now() + o.timeoutMs;
-  const timeout = <T>(p: Promise<T>): Promise<T | "timeout"> => {
+  const interrupted = new Promise<"interrupted">((r) => (o.signal?.aborted ? r("interrupted") : o.signal?.addEventListener("abort", () => r("interrupted"), { once: true })));
+  const timeout = <T>(p: Promise<T>): Promise<T | "timeout" | "interrupted"> => {
     let t: NodeJS.Timeout;
-    return Promise.race([p, new Promise<"timeout">((r) => (t = setTimeout(() => r("timeout"), Math.max(0, deadline - Date.now()))))]).finally(() => clearTimeout(t));
+    return Promise.race([p, interrupted, new Promise<"timeout">((r) => (t = setTimeout(() => r("timeout"), Math.max(0, deadline - Date.now()))))]).finally(() => clearTimeout(t));
   };
   const seconds = Math.round(o.timeoutMs / 1000);
   let failure: string | undefined;
@@ -71,6 +74,10 @@ export async function runAndRecord(o: RunOptions): Promise<RunResult> {
       let exited: number | null | undefined;
       void server.exit.then((c) => (exited = c ?? -1));
       for (;;) {
+        if (o.signal?.aborted) {
+          failure = "interrupted";
+          break;
+        }
         if (exited !== undefined) {
           failure = `\`${o.start}\` exited with code ${exited} before it was ready`;
           break;
@@ -86,7 +93,8 @@ export async function runAndRecord(o: RunOptions): Promise<RunResult> {
     }
     if (!failure) {
       const code = await timeout(launch(o.command).exit);
-      if (code === "timeout") failure = `\`${o.command}\` did not finish within ${seconds}s`;
+      if (code === "interrupted") failure = code;
+      else if (code === "timeout") failure = `\`${o.command}\` did not finish within ${seconds}s`;
       else if (code !== 0) failure = `\`${o.command}\` exited with code ${code}`;
     }
   } finally {

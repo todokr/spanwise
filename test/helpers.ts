@@ -10,7 +10,7 @@ import type { Analysis, FunctionInfo, Plan } from "../src/types.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tmp = path.join(here, ".tmp");
-const cli = path.join(here, "..", "dist", "cli", "main.js");
+export const cli = path.join(here, "..", "dist", "cli", "main.js");
 const made: string[] = [];
 
 afterAll(() => {

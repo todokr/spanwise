@@ -1,9 +1,10 @@
 import util from "node:util";
+import type { AutoReport } from "../auto.js";
 import type { AcceptResult, CheckReport } from "../check.js";
 import { CATEGORIES, type Analysis, type Plan } from "../types.js";
 import type { Extension, NewPreparation } from "../planner/index.js";
 import type { InstrumentationReport } from "../report.js";
-import type { TuneReport } from "../tuner/index.js";
+import { MIN_CALLS, type TuneReport } from "../tuner/index.js";
 import type { UntestedReport } from "../untested.js";
 import type { ChangeSet } from "../transformer/index.js";
 import type { TraceNode, VerifyReport } from "../verifier/index.js";
@@ -117,6 +118,61 @@ export function verification(r: VerifyReport, strictMiss: boolean): string {
     if (run.examples.length) lines.push("", bold("Example traces"), ...run.examples.slice(0, 4).flatMap((t) => [...tree(t).map((l) => `  ${l}`), ""]));
   } else lines.push("The application was not run, so no real spans were checked.", "");
   lines.push(r.ok && !strictMiss ? paint("green", r.run ? "Verified." : "Source and helper are fine.") : paint("red", "Verification failed."));
+  return lines.join("\n");
+}
+
+export function auto(r: Omit<AutoReport, "undo">): string {
+  const name = (id: string): string => id.slice(id.indexOf("#") + 1);
+  const section = (title: string, items: string[], max?: number): string[] => (items.length ? [bold(`${title} (${items.length})`), ...list(items.map((i) => `  ${i}`), max), ""] : []);
+  const run = r.verification?.run;
+  const lines = r.diff ? [r.diff, ""] : [];
+  lines.push(
+    ...section(
+      "New spans",
+      r.spans.map((x) => {
+        const seen = x.observed ? `${x.observed.count}×, median ${x.observed.medianMs}ms${x.observed.count < MIN_CALLS ? ", too few calls to judge" : ""}` : run ? "not reached by the run" : "";
+        return `${paint("green", "+")} ${x.spanName}${seen ? `  ${seen}` : ""}\n    ${dim(x.reason)}`;
+      }),
+      50,
+    ),
+    ...section("Spans removed after measuring", r.dropped.map((x) => `${paint("red", "-")} ${x.spanName}${x.new ? "" : "  (had a span before this run)"}\n    ${dim(x.reason)}`), 50),
+    ...section("New functions without a span", r.excluded.map((x) => `- ${name(x.function)}\n    ${dim(x.reason)}`), 30),
+    ...section("Followed to a new place", r.followed.map((m) => `${m.from} → ${m.to}`)),
+    ...section("Taken out of the plan, because the function is gone", r.gone),
+    ...section("Also added, because the plan has them", r.also.added),
+    ...section("Also removed, because the plan does not have them", r.also.removed),
+  );
+  if (run) {
+    lines.push(
+      `${bold("Application")} ${dim(run.command)}`,
+      `  ${ok(!run.failures.length)} ${run.observed.length} of ${r.verification!.source.instrumented} functions produced spans, in ${s(run.traces, "trace")} (median ${run.spansPerTrace.median}, max ${run.spansPerTrace.max} per trace)`,
+      ...run.failures.map((f) => `  ${ok(false)} ${f}`),
+      "",
+    );
+    const fresh = new Set(r.spans.map((x) => x.spanName));
+    const shows = (n: TraceNode): boolean => (n.radiosonde && fresh.has(n.name)) || n.children.some(shows);
+    const examples = run.examples.filter(shows).slice(0, 2);
+    if (examples.length) lines.push(bold("Example traces"), ...examples.flatMap((t) => [...tree(t).map((l) => `  ${l}`), ""]));
+  }
+  for (const c of r.verification?.contract.filter((x) => !x.ok) ?? []) lines.push(`${ok(false)} Helper: ${c.name}${c.detail ? `: ${c.detail}` : ""}`);
+  lines.push(
+    ...section("Only suggestions, nothing was done about them", [
+      ...r.suggestions.map((x) => `${x.action === "add" ? "+" : "-"} ${x.spanName}: ${x.reason}\n    ${dim(`radiosonde tune --write ${x.spanName}`)}`),
+    ]),
+    ...section("Worth a look", [
+      ...r.problems,
+      ...r.changed.map((c) => `${name(c.function)} changed a lot: ${c.changes.join("; ")}. Is its span still right? If so: radiosonde accept ${name(c.function)}`),
+      ...r.notes,
+    ]),
+  );
+  if (!r.ok) {
+    if (run?.failures.length) lines.push("Radiosonde did not try whether the command also fails without the changes.");
+    lines.push(paint("red", `${r.failure}. ${r.undone ? "Everything was undone." : r.files.length ? "The changes are still there." : "There was nothing to undo."}`));
+  } else if (!r.files.length) lines.push(paint("green", "Nothing to do. The source and the plan fit the code."));
+  else {
+    lines.push(`Changed ${s(r.files.length, "file")}: ${r.files.join(", ")}.`);
+    if (!run && r.verification) lines.push("The application was not run, so no real spans were checked. Set verify.command in radiosonde.config.json, or pass --command.");
+  }
   return lines.join("\n");
 }
 
