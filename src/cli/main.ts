@@ -2,24 +2,25 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
-import { execSync } from "node:child_process";
 import { Command, InvalidArgumentError, Option } from "commander";
 import { analyze } from "../analyzer/index.js";
 import { findHelper } from "../analyzer/project.js";
+import { auto } from "../auto.js";
 import { accept, check, writeAccepted } from "../check.js";
 import { loadConfig, type Config } from "../config.js";
-import { createPlan, extendPlan, prepareNew, preparePlan } from "../planner/index.js";
+import { createPlan, extendPlan, prepareNew, preparePlan, type Preparation } from "../planner/index.js";
 import { answerJsonSchema, SYSTEM } from "../planner/prompt.js";
 import { readAnswers } from "../planner/providers.js";
-import { baselineOf, isEdited, movePlanEntries, readPlan, writePlan } from "../plan.js";
+import { isEdited, movePlanEntries, readPlan, writePlan } from "../plan.js";
 import { buildReport } from "../report.js";
-import { formatDiff, planChanges, revertChanges, rollbackChanges, saveOriginals, writeChanges, type ChangeSet } from "../transformer/index.js";
-import { FINDINGS, RadiosondeError, type Plan } from "../types.js";
-import { tune } from "../tuner/index.js";
+import { formatDiff, rollbackChanges, type ChangeSet } from "../transformer/index.js";
+import { planChangeSets, writeChecked } from "../transformer/write.js";
+import { FINDINGS, RadiosondeError, type Analysis, type Plan } from "../types.js";
+import { suggestionMoves, tune } from "../tuner/index.js";
 import { readTraces } from "../tuner/traces.js";
 import { untested } from "../untested.js";
 import { statePath, writeAtomic } from "../util.js";
-import { readLastVerify, SPANS_FILE, verify } from "../verifier/index.js";
+import { readLastVerify, SPANS_FILE, verify, type VerifyOptions } from "../verifier/index.js";
 import * as print from "./print.js";
 
 const version = (JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
@@ -64,10 +65,31 @@ const needPlan = (file: string): Plan => {
 async function confirm(question: string, flag: string): Promise<boolean> {
   if (!process.stdin.isTTY) throw new RadiosondeError(`${question}\nNot a terminal, so nothing was done. Pass ${flag} to go ahead.`);
   const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-  const answer = await rl.question(`${question} [y/N] `);
+  // Ctrl+C and Ctrl+D close the prompt without an answer.
+  const answer = await Promise.race([rl.question(`${question} [y/N] `), new Promise<string>((r) => rl.once("close", () => r("")))]);
   rl.close();
   return /^y(es)?$/i.test(answer.trim());
 }
+
+const printInput = (o: Common, prep: Preparation): void =>
+  console.log(
+    o.json
+      ? JSON.stringify({ system: SYSTEM, messages: prep.batches.map((b) => b.message), answerSchema: answerJsonSchema() }, null, 2)
+      : [`# system\n${SYSTEM}`, ...prep.batches.map((b, i) => `# message ${i + 1} of ${prep.batches.length}\n${b.message}`)].join("\n\n"),
+  );
+
+/** False when the user does not want the code to be sent to the LLM. */
+async function agreeToSend(o: { yes?: boolean; answers?: string; refresh?: boolean }, config: Config, analysis: Analysis, prep: Preparation): Promise<boolean> {
+  const pending = o.answers !== undefined ? 0 : o.refresh ? prep.batches.length : prep.batches.length - prep.cached;
+  if (pending && !o.yes && !config.llm.allowSendingCode) {
+    const where = config.llm.provider === "claude-cli" ? "Claude Code" : "the Anthropic API";
+    const question = `Send the source of up to ${prep.candidates.length} functions (${Math.ceil(prep.characters / 1000)}k characters, ${pending} request${pending > 1 ? "s" : ""}) from ${analysis.project.name} to ${where} (${config.llm.model})?\nValues that look like credentials are redacted. \`--dry-run\` shows the exact input.`;
+    if (!(await confirm(question, "--yes, or set llm.allowSendingCode,"))) return false;
+  }
+  if (pending) note(`Asking ${config.llm.model} about ${prep.candidates.length} functions...`);
+  return true;
+}
+const progress = (done: number, total: number): void => void (total > 1 && note(`  ${done}/${total}`));
 
 command("analyze", "find functions and how they call each other")
   .option("--no-cache", "ignore the cached analysis")
@@ -98,23 +120,15 @@ command("plan", "choose the functions that deserve a span")
     const fresh = o.new && previous ? prepareNew(analysis, config, previous) : undefined;
     const prep = fresh ?? preparePlan(analysis, config, previous);
     if (o.dryRun) {
-      if (o.json) console.log(JSON.stringify({ system: SYSTEM, messages: prep.batches.map((b) => b.message), answerSchema: answerJsonSchema() }, null, 2));
-      else console.log([`# system\n${SYSTEM}`, ...prep.batches.map((b, i) => `# message ${i + 1} of ${prep.batches.length}\n${b.message}`)].join("\n\n"));
-      return;
+      return printInput(o, prep);
     }
     if (!fresh && previous && isEdited(previous) && !o.force)
       throw new RadiosondeError(
         `${path.basename(planFile)} was edited by hand. Regenerating would drop those edits, except entries with \`locked: true\`.\nTo only add functions that are new, use \`radiosonde plan --new\`. Pass --force to regenerate anyway.`,
       );
     const answers = o.answers === undefined ? undefined : readAnswers(path.resolve(o.answers));
-    const pending = answers ? 0 : o.refresh ? prep.batches.length : prep.batches.length - prep.cached;
-    if (pending && !o.yes && !config.llm.allowSendingCode) {
-      const where = config.llm.provider === "claude-cli" ? "Claude Code" : "the Anthropic API";
-      const question = `Send the source of up to ${prep.candidates.length} functions (${Math.ceil(prep.characters / 1000)}k characters, ${pending} request${pending > 1 ? "s" : ""}) from ${analysis.project.name} to ${where} (${config.llm.model})?\nValues that look like credentials are redacted. \`--dry-run\` shows the exact input.`;
-      if (!(await confirm(question, "--yes, or set llm.allowSendingCode,"))) return;
-    }
-    if (pending) note(`Asking ${config.llm.model} about ${prep.candidates.length} functions...`);
-    const opts = { ...(answers && { answers }), refresh: !!o.refresh, onProgress: (done: number, total: number) => total > 1 && note(`  ${done}/${total}`) };
+    if (!(await agreeToSend(o, config, analysis, prep))) return;
+    const opts = { ...(answers && { answers }), refresh: !!o.refresh, onProgress: progress };
     if (fresh) {
       const { text, ...added } = await extendPlan(analysis, config, fresh, before!, opts);
       const written = text !== before;
@@ -129,28 +143,6 @@ command("plan", "choose the functions that deserve a span")
     out(o, plan, () => print.plan(plan, path.relative(process.cwd(), planFile)));
   });
 
-const runCheck = (root: string, command: string): string | undefined => {
-  try {
-    execSync(command, { cwd: root, stdio: "pipe" });
-    return undefined;
-  } catch (e) {
-    const { stdout, stderr } = e as { stdout?: Buffer; stderr?: Buffer };
-    return `${stdout ?? ""}${stderr ?? ""}`.trim().slice(0, 4000) || (e as Error).message;
-  }
-};
-
-/** Runs the formatter on the files that exist after the change. Returns its output when it fails. */
-function runFormat(set: ChangeSet, command: string): string | undefined {
-  const quote = (f: string): string => (process.platform === "win32" ? `"${f}"` : `'${f.replace(/'/g, "'\\''")}'`);
-  const files = set.changes.filter((c) => c.after !== undefined && !c.restored).map((c) => quote(c.file));
-  // In parts, because a command line has a maximum length.
-  for (let i = 0; i < files.length; i += 200) {
-    const failure = runCheck(set.root, `${command} ${files.slice(i, i + 200).join(" ")}`);
-    if (failure) return failure;
-  }
-  return undefined;
-}
-
 async function carryOut(o: Common & { yes?: boolean; dryRun?: boolean; whitespace?: boolean }, set: ChangeSet, config: Config, verb: string, alternatives: (() => ChangeSet)[] = []): Promise<void> {
   const summarize = () => ({ added: set.added, removed: set.removed, renamed: set.renamed, unchanged: set.unchanged.length, skipped: set.skipped, warnings: set.warnings, files: set.changes.map((c) => c.file) });
   if (!set.changes.length) return out(o, { ...summarize(), applied: false }, () => print.changes(set, "Nothing to change."));
@@ -158,32 +150,7 @@ async function carryOut(o: Common & { yes?: boolean; dryRun?: boolean; whitespac
   if (o.dryRun) return o.json ? console.log(JSON.stringify({ ...summarize(), applied: false, diff: formatDiff(set.changes, { whitespace: true }) }, null, 2)) : undefined;
   if (!o.yes && !(await confirm(`${verb} ${set.changes.length} file${set.changes.length > 1 ? "s" : ""}?`, "--yes"))) return;
 
-  const { checkCommand: check, formatCommand: format } = config.apply;
-  const attempt = (changes: ChangeSet): { command: string; output: string } | undefined => {
-    writeChanges(changes);
-    for (const [command, run] of [[format, (c: string) => runFormat(changes, c)], [check, (c: string) => runCheck(set.root, c)]] as const) {
-      const output = command && run(command);
-      if (!output) continue;
-      revertChanges(changes);
-      return { command, output };
-    }
-    return undefined;
-  };
-  let failure = attempt(set);
-  if (failure && failure.command === check) {
-    const before = runCheck(set.root, check);
-    if (before) throw new RadiosondeError(`\`${check}\` also fails without the changes, so Radiosonde could not tell whether they are safe. They were undone.\n${before}`);
-    const tried = new Set([JSON.stringify(set.changes)]);
-    for (const next of alternatives) {
-      const other = next();
-      if (tried.size === tried.add(JSON.stringify(other.changes)).size) continue;
-      failure = attempt(other);
-      set = other;
-      if (!failure) break;
-    }
-  }
-  if (failure) throw new RadiosondeError(`\`${failure.command}\` fails with the changes, so they were undone.\n${failure.output}`);
-  if (format) saveOriginals(set);
+  set = writeChecked(set, config, alternatives);
   if (o.json) console.log(JSON.stringify({ ...summarize(), applied: true }, null, 2));
   else console.log(`Done. ${set.changes.length} file${set.changes.length > 1 ? "s" : ""} changed.`);
 }
@@ -196,13 +163,8 @@ command("apply", "make the source match the plan")
   .action(async (o: Common & { yes?: boolean; dryRun?: boolean; whitespace?: boolean }) => {
     const { root, config, planFile } = context(o);
     const plan = needPlan(planFile);
-    // A project with its own check is compiled once by that command instead of twice.
-    const compile = !config.apply.checkCommand;
-    await carryOut(o, planChanges(root, config, plan, { compile }), config, "Change", [
-      // Radiosonde's own, slower type check finds the functions that need the other form of the wrapper.
-      () => planChanges(root, config, plan),
-      () => planChanges(root, config, plan, { bodyOnly: true }),
-    ]);
+    const [set, alternatives] = planChangeSets(root, config, plan);
+    await carryOut(o, set, config, "Change", alternatives);
   });
 
 command("diff", "show what Radiosonde added to the source")
@@ -235,37 +197,86 @@ const positive = (v: string): number => {
   return n;
 };
 
-command("verify", "run the application and check the spans it produces")
-  .option("--plan <file>", "plan file to read")
-  .option("--command <cmd>", "command that exercises the application (default: verify.command in the config)")
-  .option("--start <cmd>", "server to start first and stop afterwards")
-  .option("--ready <url>", "the server is ready once this URL answers")
-  .option("--timeout <seconds>", "limit for the whole run", positive)
-  .option("--no-run", "only check the source and the helper")
+interface RunFlags {
+  command?: string;
+  start?: string;
+  ready?: string;
+  timeout?: number;
+  run: boolean;
+  verbose?: boolean;
+}
+
+/** How to run the application. Without `command` when it is not to be run, or nothing says how. */
+function runOptions(o: RunFlags, config: Config): VerifyOptions {
+  const cmd = o.command ?? config.verify.command;
+  // A start command from the config belongs to the command from the config.
+  const start = o.start ?? (o.command ? undefined : config.verify.start);
+  const readyUrl = o.ready ?? (start ? config.verify.readyUrl : undefined);
+  if (o.run && start && !readyUrl) throw new RadiosondeError("--start needs --ready <url> to know when the server is up.");
+  return {
+    ...(o.run && cmd && { command: cmd }),
+    ...(start && { start }),
+    ...(readyUrl && { readyUrl }),
+    timeoutSeconds: o.timeout ?? config.verify.timeoutSeconds,
+    verbose: !!o.verbose,
+  };
+}
+
+const runFlags = (c: Command): Command =>
+  c
+    .option("--command <cmd>", "command that exercises the application (default: verify.command in the config)")
+    .option("--start <cmd>", "server to start first and stop afterwards")
+    .option("--ready <url>", "the server is ready once this URL answers")
+    .option("--timeout <seconds>", "limit for the whole run", positive)
+    .option("--no-run", "only check the source and the helper")
+    .option("--verbose", "print the output of the commands");
+
+runFlags(command("verify", "run the application and check the spans it produces").option("--plan <file>", "plan file to read"))
   .option("--strict", "fail when a planned function was not exercised")
-  .option("--verbose", "print the output of the commands")
-  .action(async (o: Common & { command?: string; start?: string; ready?: string; timeout?: number; run: boolean; strict?: boolean; verbose?: boolean }) => {
+  .action(async (o: Common & RunFlags & { strict?: boolean }) => {
     const { root, config, planFile } = context(o);
     const plan = needPlan(planFile);
-    const cmd = o.command ?? config.verify.command;
-    // A start command from the config belongs to the command from the config.
-    const start = o.start ?? (o.command ? undefined : config.verify.start);
-    const readyUrl = o.ready ?? (start ? config.verify.readyUrl : undefined);
-    if (o.run && !cmd)
+    const run = runOptions(o, config);
+    if (o.run && !run.command)
       throw new RadiosondeError("Radiosonde needs a command that exercises the application, e.g. `radiosonde verify --command \"npm run test:e2e\"`.\nSet verify.command in radiosonde.config.json to make it permanent, or pass --no-run to skip this part.");
-    if (o.run && start && !readyUrl) throw new RadiosondeError("--start needs --ready <url> to know when the server is up.");
     const { analysis } = analyze(root, config);
-    const report = await verify(root, config, analysis, plan, findHelper(root, config), {
-      ...(o.run && cmd && { command: cmd }),
-      ...(start && { start }),
-      ...(readyUrl && { readyUrl }),
-      timeoutSeconds: o.timeout ?? config.verify.timeoutSeconds,
-      verbose: !!o.verbose,
-    });
+    const report = await verify(root, config, analysis, plan, findHelper(root, config), run);
     const missed = !!o.strict && !!report.run?.notObserved.length;
     out(o, { ...report, ok: report.ok && !missed }, () => print.verification(report, missed));
     if (!report.ok || missed) process.exitCode = 1;
   });
+
+runFlags(
+  command("auto", "after a change to the code: decide about new functions, apply, verify, and drop spans that turn out to be noise")
+    .option("--plan <file>", "plan file to update")
+    .addOption(new Option("--provider <name>", "who decides").choices(["anthropic", "claude-cli", "static"]))
+    .option("--model <id>", "model to use")
+    .option("--answers <file>", "take the decisions from a JSON file instead of calling an LLM (see --dry-run --json)")
+    .option("--dry-run", "show exactly what would be sent to the LLM, and stop")
+    .option("-y, --yes", "send code to the LLM and keep the result without asking"),
+).action(async (o: Common & RunFlags & { provider?: Config["llm"]["provider"]; model?: string; answers?: string; dryRun?: boolean; yes?: boolean }) => {
+  const { root, config, planFile } = context(o);
+  if (o.provider) config.llm.provider = o.provider;
+  if (o.model) config.llm.model = o.model;
+  const plan = needPlan(planFile);
+  const { analysis } = analyze(root, config);
+  const prep = prepareNew(analysis, config, plan);
+  if (o.dryRun) return printInput(o, prep);
+  // Asked at the end, but without a terminal all the work before it would be for nothing.
+  if (!o.yes && !process.stdin.isTTY) throw new RadiosondeError("Not a terminal, so nobody can confirm the result, and nothing was done. Pass --yes to go ahead.");
+  const run = runOptions(o, config);
+  const answers = o.answers === undefined ? undefined : readAnswers(path.resolve(o.answers));
+  if (!(await agreeToSend(o, config, analysis, prep))) return;
+  const { undo, ...report } = await auto(root, config, planFile, { analysis, prep, run, ...(answers && { answers }), onDecided: progress, onStep: note });
+  if (!o.json) console.log(print.auto(report));
+  if (report.ok && report.files.length && !o.yes && !(await confirm("Keep these changes?", "--yes"))) {
+    undo();
+    report.undone = "not confirmed";
+    note("Everything is as it was before.");
+  }
+  if (o.json) console.log(JSON.stringify(report, null, 2));
+  if (!report.ok) process.exitCode = 1;
+});
 
 /** Spans from the given files, or from the last `verify`. */
 function recordedSpans(root: string, files: string[] | undefined, flag: string): ReturnType<typeof readTraces> {
@@ -296,11 +307,7 @@ command("tune", "suggest changes to the plan from recorded traces")
     }
     const written = !!o.write && report.suggestions.length > 0;
     if (written) {
-      const moves = report.suggestions.map((x) => {
-        const fn = analysis.functions.find((f) => f.id === x.function)!;
-        return { to: x.action === "add" ? ("spans" as const) : ("excluded" as const), function: fn.name, file: fn.file, category: fn.staticCategory, name: x.spanName, reason: x.reason, baseline: baselineOf(fn) };
-      });
-      writeAtomic(planFile, movePlanEntries(fs.readFileSync(planFile, "utf8"), moves));
+      writeAtomic(planFile, movePlanEntries(fs.readFileSync(planFile, "utf8"), suggestionMoves(report.suggestions, analysis)));
     }
     out(o, { ...report, written }, () => print.tuning(report, written ? path.relative(process.cwd(), planFile) : undefined));
   });

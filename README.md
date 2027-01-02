@@ -23,6 +23,7 @@ npm install @opentelemetry/api        # 計装したコードが使う唯一の�
 
 npx radiosonde analyze                # 関数と呼び出し関係を調べる
 npx radiosonde plan                   # Span を付ける関数を LLM が選ぶ → radiosonde.plan.yaml
+npx radiosonde auto                   # 実装のあとに。新しい関数の判断から apply、verify まで続けて行う
 npx radiosonde plan --new             # 計画にない新しい関数だけを判断して、計画に足す
 npx radiosonde apply                  # Diff を見せて、確認してから書き換える
 npx radiosonde verify --command "npm run test:e2e"
@@ -53,7 +54,7 @@ pnpm 10 では、`pnpm add -D --allow-build=radiosonde github:todokr/radiosonde`
 
 ### 共通の注意
 
-Node.js 20.6 以上で動きます。どのコマンドも `--json` で機械可読な出力になります。端末以外から実行するときは `plan` と `apply` と `rollback` に `--yes` が必要です。
+Node.js 20.6 以上で動きます。どのコマンドも `--json` で機械可読な出力になります。端末以外から実行するときは `auto` と `plan` と `apply` と `rollback` に `--yes` が必要です。
 
 ### plan: 誰が選ぶか
 
@@ -73,7 +74,7 @@ Span 名の既定値は、メソッドなら `OrderService.placeOrder`、モジ�
 
 #### plan --new: 新しい関数だけを足す
 
-機能を実装したあとは、`plan` をやり直す代わりに `plan --new` を使います。`plan` は `locked` でない関数をすべて選び直しますが、`plan --new` は計画の `spans` にも `excluded` にもない関数だけを判断します。
+機能を実装したあとは、`plan` をやり直す代わりに `plan --new` を使います。適用と確認まで続けて行うなら、[`auto`](#auto-実装後の計装を-1-回で済ませる) を使います。`plan` は `locked` でない関数をすべて選び直しますが、`plan --new` は計画の `spans` にも `excluded` にもない関数だけを判断します。
 
 ```sh
 npx radiosonde plan --new             # 新しい関数を判断して、計画に足す
@@ -85,6 +86,61 @@ npx radiosonde apply
 - 付けないと判断した関数も `excluded` に入るので、次からは判断しません。
 - 改名や移動をしたらしい計装対象の関数は、新しい関数として扱わずに知らせます。`radiosonde accept` で付け替えてください。
 - すでにある判断は見直しません。大きく変わった関数は `check` の `changed` で分かります。全体を選び直したいときは `plan` を使います。
+
+### auto: 実装後の計装を 1 回で済ませる
+
+計画を作って適用したプロジェクトで、機能を実装したあとに実行します。
+
+```sh
+npx radiosonde auto
+```
+
+1. 改名や移動をした関数の項目を付け替え、なくなった関数の項目を計画から消します。
+2. 計画にない関数だけを判断して、計画に足します（`plan --new` と同じ）。
+3. ソースを計画に合わせます（`apply` と同じ）。
+4. アプリケーションを実行し、Span が出ることを確かめます（`verify` と同じ）。
+5. 測定の結果、不要と分かった Span を外し、もう一度実行して確かめます。条件は `tune` の「外す」と同じです。
+
+```
+New spans (3)
+  + OrderRepository.cancel  4×, median 1.61ms
+    Persistence boundary
+  + OrderService.cancelOrder  4×, median 27.11ms
+    Cancels an order and refunds it
+  + FakePaymentGateway.refund  4×, median 25.29ms
+    Payment provider boundary
+
+Spans removed after measuring (1)
+  - OrderController.cancelOrder
+    Measured: covers the same time as OrderService.cancelOrder: only 0.36ms of 27ms is its own, median of 4 calls
+```
+
+最後に差分と理由を示し、変更を残すかを尋ねます。断るか、途中で失敗するか中断すると、ソースも計画も実行前の状態に戻します。することがなければ、アプリケーションも実行せずに終わります。
+
+- **実行するコマンドは、設定の `verify` か `--command` で渡します。** どちらもなければソースとヘルパーだけを確かめ、Span は外しません。
+- **外すかどうかは、3 回以上呼ばれた関数だけで判定します。** 新しい機能を数回通るコマンドにしてください。実行で通らなかった関数は、そう表示します。
+- **前からある Span も、不要と分かれば外します。** 残したい項目には `locked: true` を付けてください。
+- Span を足す提案は推測を含むので、知らせるだけです。大きく変わった関数も知らせるだけで、判断は見直しません。
+- `--yes` を付けると、LLM への送信も、変更を残すことも、確認せずに進めます。
+
+#### Claude Code から使う
+
+関数の判断を Claude Code に任せると、API キーは要りません。手順は skill にしてあるので、プロジェクトにコピーしてコミットします。
+
+```sh
+mkdir -p .claude/skills
+cp -r node_modules/radiosonde/skills/radiosonde .claude/skills/
+```
+
+実行方法、関数を選ぶ基準、失敗したときの対処、結果の見せ方は [`SKILL.md`](skills/radiosonde/SKILL.md) にあります。プロジェクトに合わせて直してください。Radiosonde を更新したときは、コピーし直します。
+
+`/radiosonde` で呼び出せます。機能を実装したあとに Claude Code が自分で使うように、`CLAUDE.md` にも 1 行書いておきます。
+
+```md
+サーバー側の機能を実装したら、最後に radiosonde の skill で計装を更新する。
+```
+
+それでも使い忘れることはあります。CI で [`check`](#check-観測の抜けを探す) を実行しておくと、漏れに気付けます。
 
 ### verify: 何を確かめるか
 
@@ -123,7 +179,7 @@ Jest はテストごとに独立したグローバルを使うため、Jest の�
 - run: npx radiosonde check
 ```
 
-`new` は `plan --new` で計画に足し、`apply` します。Span を増やさずに片付けるなら `radiosonde accept <関数名>` を使います。`new` は `excluded` に入れ、`changed` は今のコードを新しい基準にし、`lost` は移動先に付け替えるか項目を消します。関数名を省くと全部が対象です。計画に書いたコメントは残ります。
+`new` は `auto` で片付けるか、`plan --new` で計画に足して `apply` します。Span を増やさずに片付けるなら `radiosonde accept <関数名>` を使います。`new` は `excluded` に入れ、`changed` は今のコードを新しい基準にし、`lost` は移動先に付け替えるか項目を消します。関数名を省くと全部が対象です。計画に書いたコメントは残ります。
 
 `changed` の基準は、計画の `baseline` にあります。`check` より前に作った計画や手で足した項目には `baseline` がないので、一度 `radiosonde accept` を実行してください。
 
@@ -276,6 +332,8 @@ npm run typecheck
 
 - `src/analyzer`: TypeScript Compiler API による関数の抽出と Call Graph
 - `src/planner`: LLM への入力、回答の検証、計画の組み立てと追加
+- `skills/radiosonde`: Claude Code 用の skill
+- `src/auto.ts`: 判断から確認までの一連の流れと、失敗したときの取り消し
 - `src/tuner`: 記録した Trace の読み込みと、計画への提案
 - `src/check.ts`: 計画と今のコードの比較
 - `src/untested.ts`: 実際の利用とテストの Trace の比較

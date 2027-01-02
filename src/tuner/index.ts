@@ -1,5 +1,5 @@
 import { IO_PACKAGES } from "../analyzer/classify.js";
-import { resolvePlan, spanNames } from "../plan.js";
+import { baselineOf, resolvePlan, spanNames, type PlanMove } from "../plan.js";
 import { isCandidate, recursiveFunctions } from "../planner/input.js";
 import type { Analysis, FunctionInfo, Plan } from "../types.js";
 import { median, round, tally } from "../util.js";
@@ -36,7 +36,7 @@ export interface TuneOptions {
 }
 
 /** One call says little: the first one also pays for loading and compiling. */
-const MIN_CALLS = 3;
+export const MIN_CALLS = 3;
 const MIN_MS = 20;
 /** Part of a span's time that must be unexplained. */
 const BLIND_SHARE = 0.25;
@@ -297,3 +297,10 @@ export function tune(spans: RecordedSpan[], analysis: Analysis, plan: Plan, opts
     unknown,
   };
 }
+
+/** The suggestions as changes of the plan file. */
+export const suggestionMoves = (suggestions: Suggestion[], analysis: Analysis): PlanMove[] =>
+  suggestions.map((x) => {
+    const fn = analysis.functions.find((f) => f.id === x.function)!;
+    return { to: x.action === "add" ? "spans" : "excluded", function: fn.name, file: fn.file, category: fn.staticCategory, name: x.spanName, reason: x.reason, baseline: baselineOf(fn) };
+  });

@@ -178,11 +178,14 @@ export interface AcceptResult {
 /**
  * Settles what {@link check} found without changing any span: the plan catches up with the code.
  * Comments and everything else in the plan file stay. Writes nothing.
+ * With `lostOnly`, settles the entries whose function was renamed, moved or deleted, and nothing else.
  */
-export function accept(file: string, analysis: Analysis, only: string[] = []): AcceptResult {
+export function accept(file: string, analysis: Analysis, only: string[] = [], opts: { lostOnly?: boolean } = {}): AcceptResult {
   const plan = readPlan(file);
   if (!plan) throw new RadiosondeError(`${file} not found`);
-  const { resolved, fresh, changed, lost, withoutBaseline } = find(analysis, plan);
+  const found = find(analysis, plan);
+  const { resolved, lost } = found;
+  const { fresh, changed, withoutBaseline } = opts.lostOnly ? { fresh: [], changed: [], withoutBaseline: [] } : found;
   const used = new Set<string>();
   const wanted = (...names: (string | undefined)[]): boolean => {
     const hits = only.filter((o) => names.includes(o));

@@ -48,6 +48,7 @@ export interface VerifyOptions {
   readyUrl?: string;
   timeoutSeconds: number;
   verbose?: boolean;
+  signal?: AbortSignal;
 }
 
 /** More spans of one function than this in one trace make it hard to read. */
@@ -92,6 +93,7 @@ export async function verify(root: string, config: Config, analysis: Analysis, p
       timeoutMs: opts.timeoutSeconds * 1000,
       logFile: statePath(root, "verify.log"),
       ...(opts.verbose && { verbose: true }),
+      ...(opts.signal && { signal: opts.signal }),
     });
     writeState(root, SPANS_FILE, result.spans.map((s) => `${JSON.stringify(s)}\n`).join(""));
     report.run = evaluate(opts.command, result.spans, live, analysis);
