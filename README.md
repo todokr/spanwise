@@ -125,16 +125,22 @@ Spans removed after measuring (1)
 
 #### Claude Code から使う
 
-関数の判断を Claude Code に任せると、API キーは要りません。プロジェクトの `CLAUDE.md` に、たとえば次のように書きます。
+関数の判断を Claude Code に任せると、API キーは要りません。手順は skill にしてあるので、プロジェクトにコピーしてコミットします。
+
+```sh
+mkdir -p .claude/skills
+cp -r node_modules/radiosonde/skills/radiosonde .claude/skills/
+```
+
+実行方法、関数を選ぶ基準、失敗したときの対処、結果の見せ方は [`SKILL.md`](skills/radiosonde/SKILL.md) にあります。プロジェクトに合わせて直してください。Radiosonde を更新したときは、コピーし直します。
+
+`/radiosonde` で呼び出せます。機能を実装したあとに Claude Code が自分で使うように、`CLAUDE.md` にも 1 行書いておきます。
 
 ```md
-機能を実装したら、仕上げに計装を更新する。
-
-1. `npx radiosonde auto --dry-run --json` を実行する。
-2. `messages` が空でなければ、`system` の指示に従って関数を判断し、`answerSchema` の形の JSON を `.radiosonde/answers.json` に書く。複数の `messages` への回答は、1 つの `decisions` にまとめる。
-3. `npx radiosonde auto --yes --answers .radiosonde/answers.json` を実行する。`messages` が空なら `--answers` は付けない。
-4. 付けた Span と外した Span を、理由と一緒に報告する。コミットはせず、差分の確認を待つ。
+サーバー側の機能を実装したら、最後に radiosonde の skill で計装を更新する。
 ```
+
+それでも使い忘れることはあります。CI で [`check`](#check-観測の抜けを探す) を実行しておくと、漏れに気付けます。
 
 ### verify: 何を確かめるか
 
@@ -326,6 +332,7 @@ npm run typecheck
 
 - `src/analyzer`: TypeScript Compiler API による関数の抽出と Call Graph
 - `src/planner`: LLM への入力、回答の検証、計画の組み立てと追加
+- `skills/radiosonde`: Claude Code 用の skill
 - `src/auto.ts`: 判断から確認までの一連の流れと、失敗したときの取り消し
 - `src/tuner`: 記録した Trace の読み込みと、計画への提案
 - `src/check.ts`: 計画と今のコードの比較
